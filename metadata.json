@@ -1,0 +1,6 @@
+{
+  "name": "FlowBalance — Production Line Balancing",
+  "description": "Offline-capable dynamic production line balancing platform for MSME factories with SALBP-1/SALBP-2 optimization, Yamazumi charts, precedence DAG, disruption simulation, and built-in stopwatch.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
