@@ -7,3 +7,8 @@ coverage/
 .env*
 !.env.example
 public/vision-runtime/
+.venv/
+training/data/
+training/runs/
+__pycache__/
+*.pyc
