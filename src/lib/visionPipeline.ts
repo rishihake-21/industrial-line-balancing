@@ -128,6 +128,7 @@ export interface ZoneFrameFeatures {
   activeTrackCount: number;
   /** null until a product-aware detector supplies a measurement. */
   wipCount: number | null;
+  workerCount?: number;
   meanVelocity: number;
   meanAcceleration: number;
   maxDwellSec: number;

@@ -119,6 +119,12 @@ function sanitizeAssignments(raw: unknown): Record<string, string> | undefined {
 
 async function createServer() {
   const app = express();
+  // Permit shared WASM memory for parallel local inference on secure origins.
+  app.use((_req, res, next) => {
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+    next();
+  });
   app.use(express.json({ limit: '512kb' }));
 
   // GET /api/scenarios — List pre-loaded industrial MSME scenarios

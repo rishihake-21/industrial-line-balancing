@@ -1,3 +1,5 @@
+import { drawDetections, openDetector } from '../lib/liveDetector';
+import { LABELS, zoneObservation, type Track } from '../lib/detection';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -147,6 +149,12 @@ export function VisionAuditView({
   const [liveIllumGain, setLiveIllumGain] = useState(1.0);
   const [liveThreshold, setLiveThreshold] = useState(DEFAULT_PREPROCESSING.fgThreshold);
   const [liveFeatures, setLiveFeatures] = useState<Record<string, ZoneFrameFeatures>>({});
+  const [product, setProduct] = useState('');
+  const [detectorStatus, setDetectorStatus] = useState('Ready for local detection');
+  const [visible, setVisible] = useState<Track[] | null>(null);
+  const [rolling, setRolling] = useState<StationAnalyticsV2[]>([]);
+  const detectorRef = useRef<ReturnType<typeof openDetector> | null>(null);
+  const cameraContext = useRef('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Ground-truth inline editing + Digital Twin approval modal
@@ -297,6 +305,7 @@ export function VisionAuditView({
   useEffect(() => {
     return () => {
       cancelRef.current = true;
+      detectorRef.current?.dispose();
       if (workerRef.current) workerRef.current.terminate();
       if (cameraStreamRef.current) {
         cameraStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -459,6 +468,9 @@ export function VisionAuditView({
       cameraStreamRef.current.getTracks().forEach((t) => t.stop());
       cameraStreamRef.current = null;
     }
+    if (videoRef.current) videoRef.current.srcObject = null;
+    setVisible(null);
+    setRolling([]);
     setIsCameraLive(false);
     setIsAnalyzing(false);
   }, []);
@@ -505,6 +517,10 @@ export function VisionAuditView({
     const heatmapData = hCtx.createImageData(ANALYSIS_W, ANALYSIS_H);
 
     const session = createProcessorSession(activeZones, preConfig);
+    const detector = openDetector(activeZones, product, setDetectorStatus);
+    detectorRef.current = detector;
+    setVisible(null);
+    onReportChange(null);
     const frameFeatures: ZoneFrameFeatures[][] = [];
 
     const duration = vid.duration;
@@ -521,6 +537,8 @@ export function VisionAuditView({
 
     try {
       vid.pause();
+      await detector.initialized;
+      if (cancelRef.current) return;
       vid.currentTime = 0;
       await new Promise<void>((res) => {
         const done = () => {
@@ -531,8 +549,7 @@ export function VisionAuditView({
         window.setTimeout(done, 400);
       });
 
-      // Play sequentially at 2x speed (fast continuous decode without random seek overhead!)
-      vid.playbackRate = duration > 45 ? 3.0 : 2.0;
+      vid.playbackRate = 1;
 
       const processCurrentFrame = async (tSec: number) => {
         if (inFlight) {
@@ -545,6 +562,9 @@ export function VisionAuditView({
           const rgba = aCtx.getImageData(0, 0, ANALYSIS_W, ANALYSIS_H).data;
           const res = await session.processRgba(rgba, tSec, reqId++, showHeatmap);
 
+          detector.sample(vid, res.features, tSec);
+          const tracks = detector.visible(tSec);
+          setVisible(tracks);
           frameFeatures.push(res.features);
           const featMap: Record<string, ZoneFrameFeatures> = {};
           res.features.forEach((f) => {
@@ -557,7 +577,8 @@ export function VisionAuditView({
           }
 
           pCtx.drawImage(vid, 0, 0, PREVIEW_W, PREVIEW_H);
-          paintOverlay(pCtx, featMap, res.tracks, showHeatmap, activeZones);
+          paintOverlay(pCtx, featMap, detector.running ? [] : res.tracks, showHeatmap, activeZones);
+          if (showTracks && tracks) drawDetections(pCtx, tracks, tSec);
 
           setLiveFeatures(featMap);
           setLiveIllumGain(res.illuminationGain);
@@ -623,7 +644,7 @@ export function VisionAuditView({
         vid.addEventListener('ended', finish, { once: true });
         scheduleNext();
         // Hard safety timeout so headless/slow environments always finish cleanly
-        safetyTimer = window.setTimeout(finish, Math.max(18000, duration * 1000));
+        safetyTimer = window.setTimeout(finish, Math.max(18000, duration * 1200 + 2000));
       });
 
       // Wait briefly for last worker frame
@@ -642,12 +663,16 @@ export function VisionAuditView({
         const built = buildPipelineVisionReport({
           sourceName: labelName,
           sourceType: 'upload',
-          pipelineLabel: `Sequential ${targetFps} FPS · ${workerMode === 'worker' ? 'Web Worker' : 'Main Thread'} · Adaptive BG + Optical Flow + ByteTrack-lite + HMM`,
+          pipelineLabel: `Sequential ${targetFps} FPS · ${workerMode === 'worker' ? 'Web Worker' : 'Main Thread'} · Adaptive BG + Optical Flow + Motion tracks + HMM`,
           zones: activeZones,
           frameFeatures,
           taktTimeSec: targetTakt,
           availableShiftSec: shift.availableShiftSec,
         });
+        if (detector.samples) {
+          built.productLabel = product || undefined;
+          built.pipelineLabel += ' · YOLOX-Tiny';
+        }
         if (!opts?.zonesOverride && sourceType === 'upload') built.captureContext = captureContext;
         onReportChange(built);
       } else if (!cancelRef.current && frameFeatures.length < 4) {
@@ -656,6 +681,7 @@ export function VisionAuditView({
     } catch {
       setErrorMsg('Video decoding failed. Ensure the clip is MP4 (H.264) or WebM.');
     } finally {
+      detector.dispose();
       session.dispose();
       setIsAnalyzing(false);
     }
@@ -767,6 +793,7 @@ export function VisionAuditView({
     const synthRects = createDefaultZones(stations);
     const synthPolys = stationsToPolygons(stations);
     setActivePresetId(null);
+    setDetectorStatus('Synthetic frames · motion only');
     setSourceType('demo');
     setSourceName('Synthetic 6-Station Conveyor Feed (18.0s @ 10 FPS)');
     setZones(synthPolys);
@@ -834,7 +861,7 @@ export function VisionAuditView({
         const built = buildPipelineVisionReport({
           sourceName: 'Synthetic 6-Station Conveyor Feed',
           sourceType: 'demo_simulation',
-          pipelineLabel: `Continuous ${fps} FPS · ${workerMode === 'worker' ? 'Web Worker' : 'Main Thread'} · Adaptive BG + Optical Flow + ByteTrack-lite + HMM`,
+          pipelineLabel: `Continuous ${fps} FPS · ${workerMode === 'worker' ? 'Web Worker' : 'Main Thread'} · Adaptive BG + Optical Flow + Motion tracks + HMM`,
           zones: synthPolys,
           frameFeatures,
           taktTimeSec: 5.0,
@@ -863,7 +890,20 @@ export function VisionAuditView({
         video: { width: { ideal: 640 }, height: { ideal: 360 } },
         audio: false,
       });
+      if (cancelRef.current) {
+        stream.getTracks().forEach(t => t.stop());
+        return;
+      }
       cameraStreamRef.current = stream;
+      cameraContext.current = captureContext;
+      onReportChange(null);
+      setVisible(null);
+      setRolling([]);
+      setLiveFeatures({});
+      setProcessedFramesCount(0);
+      setDroppedFramesCount(0);
+      setActivePresetId(null);
+      if (sourceType !== 'camera') setZones(stationsToPolygons(stations));
       setSourceType('camera');
       setSourceName('Live Camera Stream (Real-time)');
       cameraFeaturesRef.current = [];
@@ -875,6 +915,7 @@ export function VisionAuditView({
         await videoRef.current.play();
       }
     } catch {
+      stopCamera();
       setErrorMsg('Camera permission denied or no camera detected.');
     }
   };
@@ -893,6 +934,9 @@ export function VisionAuditView({
       autoThreshold,
     });
     let reqId = 1;
+    const detector = openDetector(zones, product, setDetectorStatus);
+    detectorRef.current = detector;
+    let lastReport = 0;
     let busy = false;
     let drops = 0;
 
@@ -912,7 +956,22 @@ export function VisionAuditView({
       void session
         .processRgba(rgba, t, reqId++, showHeatmap)
         .then((res) => {
-          cameraFeaturesRef.current.push(res.features);
+          if (!cameraStreamRef.current) return;
+          detector.sample(vid, res.features, t);
+          const tracks = detector.visible(t);
+          setVisible(tracks);
+          const history = cameraFeaturesRef.current;
+          history.push(res.features);
+          // Keep the latest ten minutes, with a hard memory limit at 12 fps.
+          while (history.length > 7200 || history[0][0].timeSec < t - 600) history.shift();
+          if (t - lastReport >= 5) {
+            lastReport = t;
+            const snapshot = buildPipelineVisionReport({
+              sourceName: 'Rolling camera window', sourceType: 'camera', pipelineLabel: 'Live',
+              zones, frameFeatures: history, taktTimeSec, availableShiftSec: shift.availableShiftSec,
+            });
+            setRolling(snapshot.lines);
+          }
           const featMap: Record<string, ZoneFrameFeatures> = {};
           res.features.forEach((f) => {
             featMap[f.zoneId] = f;
@@ -923,12 +982,14 @@ export function VisionAuditView({
           }
           const pCtx = pCanvas.getContext('2d')!;
           pCtx.drawImage(vid, 0, 0, PREVIEW_W, PREVIEW_H);
-          paintOverlay(pCtx, featMap, res.tracks, showHeatmap, zones);
+          paintOverlay(pCtx, featMap, detector.running ? [] : res.tracks, showHeatmap, zones);
+          if (showTracks && tracks) drawDetections(pCtx, tracks, t);
           setLiveFeatures(featMap);
-          setProcessedFramesCount(cameraFeaturesRef.current.length);
+          setProcessedFramesCount(reqId - 1);
           setLiveIllumGain(res.illuminationGain);
           setLiveThreshold(res.effectiveThreshold);
         })
+        .catch(() => setErrorMsg('Camera frame processing failed.'))
         .finally(() => {
           busy = false;
         });
@@ -936,10 +997,15 @@ export function VisionAuditView({
 
     return () => {
       window.clearInterval(timer);
+      detector.dispose();
       session.dispose();
     };
   }, [
     isCameraLive,
+    product,
+    showTracks,
+    taktTimeSec,
+    shift.availableShiftSec,
     zones,
     fgThreshold,
     shadowSuppression,
@@ -960,13 +1026,17 @@ export function VisionAuditView({
       const built = buildPipelineVisionReport({
         sourceName: 'Live Camera Stream',
         sourceType: 'camera',
-        pipelineLabel: `Live Camera · Adaptive BG + Optical Flow + ByteTrack-lite + HMM`,
+        pipelineLabel: `Live Camera · Adaptive BG + Optical Flow + Motion tracks + HMM`,
         zones,
         frameFeatures: feats,
         taktTimeSec,
         availableShiftSec: shift.availableShiftSec,
       });
-      built.captureContext = captureContext;
+      built.captureContext = cameraContext.current;
+      if (built.lines.some(l => l.detectorSamples > 0)) {
+        built.productLabel = product || undefined;
+        built.pipelineLabel += ' · YOLOX-Tiny';
+      }
       onReportChange(built);
     } else {
       setErrorMsg('Capture at least 2 seconds of live footage before finishing.');
@@ -1099,10 +1169,10 @@ export function VisionAuditView({
         <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
           <div className="min-w-0">
             <h2 className="text-base font-semibold text-slate-900">
-              Streaming Vision Pipeline (v2 · Offline Web Worker)
+              Live detection and workstation analysis
             </h2>
             <p className="text-xs text-slate-500 mt-0.5 max-w-2xl">
-              Sequential {targetFps} FPS decoding, adaptive background subtraction, optical flow, polygonal Input/Proc/Output zones, persistent blob tracking, and 8-class HMM cycle segmentation.
+              Motion analysis targets {targetFps} FPS. Person and object detection runs separately on this device.
             </p>
           </div>
 
@@ -1161,6 +1231,19 @@ export function VisionAuditView({
           </div>
         </div>
 
+        <div className="flex flex-wrap items-center gap-3 border-b border-slate-200 px-5 py-3 text-xs">
+          <label className="flex items-center gap-2 font-semibold">
+            Count as WIP
+            <select className="rounded border border-slate-300 bg-white p-1.5" disabled={isAnalyzing}
+              value={product} onChange={e => setProduct(e.target.value)}>
+              <option value="">No product selected</option>
+              {LABELS.slice(1).sort().map(label => <option key={label}>{label}</option>)}
+            </select>
+          </label>
+          <span className="font-mono text-slate-700" role="status">{detectorStatus}</span>
+          <span className="text-slate-500">COCO classes only · People are anonymous · WIP requires two sightings</span>
+        </div>
+
         {/* Bundled Real Offline Demo Dataset Bar */}
         <div className="px-5 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="font-medium text-slate-600 whitespace-nowrap">
@@ -1203,7 +1286,7 @@ export function VisionAuditView({
 
         {/* Preprocessing & Acquisition Tuning Strip */}
         {showSettings && (
-          <div className="px-5 py-3.5 bg-slate-50/70 border-b border-slate-200 grid grid-cols-1 md:grid-cols-6 gap-4 text-xs">
+          <fieldset disabled={isAnalyzing} className="px-5 py-3.5 bg-slate-50/70 border-b border-slate-200 grid grid-cols-1 md:grid-cols-6 gap-4 text-xs">
             <div>
               <div className="flex justify-between mb-1">
                 <label htmlFor="cv-fps" className="font-medium text-slate-700">Target FPS</label>
@@ -1272,7 +1355,7 @@ export function VisionAuditView({
               <input type="checkbox" checked={showTracks} onChange={(e) => setShowTracks(e.target.checked)} />
               Object Tracks
             </label>
-          </div>
+          </fieldset>
         )}
 
         {errorMsg && (
@@ -1356,6 +1439,7 @@ export function VisionAuditView({
               {zones.map((zone, idx) => {
                 const feat = liveFeatures[zone.id];
                 const repLine = report?.lines.find((l) => l.zoneId === zone.id);
+                const counts = visible ? zoneObservation(visible, zone.id, product) : null;
                 const cls = feat?.rawClass ?? 'Unknown';
                 const clsStyle = CLASS_STYLE[cls];
                 return (
@@ -1379,7 +1463,8 @@ export function VisionAuditView({
                     </div>
                     <div className="flex justify-between text-[10px] font-mono tabular-nums text-slate-500">
                       <span>Flow {feat ? `${feat.flowMagnitude}px` : '—'}</span>
-                      <span>WIP {(feat ? feat.wipCount : repLine?.avgWipCount) ?? '—'}</span>
+                      <span>People {isAnalyzing ? (counts?.workerCount ?? '—') : repLine?.avgWorkers ?? '—'}</span>
+                      <span>WIP {isAnalyzing ? counts?.wipCount ?? '—' : repLine?.avgWipCount ?? '—'}</span>
                       <span>
                         Conf {feat ? `${Math.round(feat.confidence * 100)}%` : repLine ? `${Math.round(repLine.avgConfidence * 100)}%` : '—'}
                       </span>
@@ -1395,6 +1480,35 @@ export function VisionAuditView({
         </div>
       </section>
 
+      {(isCameraLive || report) && (
+        <section className="rounded-lg border border-slate-200 bg-white p-5 space-y-3">
+          <h3 className="font-semibold text-sm">Adaptive workload · {isCameraLive ? 'Last 10 minutes' : 'Analyzed footage'}</h3>
+          <p className="text-xs text-slate-600">
+            Estimated from processing, handling and inspection over up to 30 recent normal cycles.
+            Waiting and rework are excluded. These are station estimates, not individual performance scores.
+            {isCameraLive ? ' Updated every 5 seconds.' : ' Product class · ' + (report?.productLabel ?? 'none')}
+          </p>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {(isCameraLive ? rolling : report?.lines ?? []).map(line => {
+              const { activeSec, loadPct, samples } = line.workload;
+              return (
+                <div key={line.zoneId} className="rounded-md border border-slate-200 p-3 text-xs space-y-2">
+                  <div className="flex justify-between gap-2 font-semibold">
+                    <span>{line.label}</span>
+                    <span>{samples < 3 ? 'Collecting cycles' : loadPct == null ? '—' : formatPct(loadPct) + ' of takt'}</span>
+                  </div>
+                  <div className="h-1.5 rounded bg-slate-100 overflow-hidden">
+                    <div className={loadPct != null && loadPct > 100 ? 'h-full bg-amber-500' : 'h-full bg-teal-600'}
+                      style={{ width: Math.min(100, loadPct ?? 0) + '%' }} />
+                  </div>
+                  <div>{activeSec == null ? '—' : formatSec(activeSec)} active · {samples} cycles</div>
+                  <div className="text-slate-500">Avg people {line.avgWorkers ?? '—'} · Avg WIP {line.avgWipCount ?? '—'} · {line.detectorSamples} samples</div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
       {/* Generated v2 Computer Vision Report */}
       {report && (
         <div className="space-y-5" data-testid="cv-report-section">

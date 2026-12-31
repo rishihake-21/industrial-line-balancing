@@ -43,7 +43,7 @@ import type {
 import type { PipelineVisionReport } from './lib/productionEvents';
 
 const STORAGE_KEY = 'flowbalance_workspace_v1';
-const CV_REPORT_STORAGE_KEY = 'flowbalance_cv_report_v3';
+const CV_REPORT_STORAGE_KEY = 'flowbalance_cv_report_v4';
 
 function loadInitialVisionReport(): PipelineVisionReport | null {
   try {

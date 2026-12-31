@@ -1,3 +1,4 @@
+import { estimateWorkload } from './workload';
 import { round1 } from './solver';
 import {
   ACTIVITY_CLASSES,
@@ -45,8 +46,8 @@ export interface ProductionEvent {
   stationId: string;
   zoneId: string;
   eventType:
-    | 'PART_ENTRY'
-    | 'PART_EXIT'
+    | 'MOTION_ENTRY'
+    | 'MOTION_EXIT'
     | 'OP_START'
     | 'OP_COMPLETE'
     | 'MICRO_STOP'
@@ -107,6 +108,9 @@ export interface StationAnalyticsV2 {
   cvRatio: number; // coefficient of variation
   processingTimeSharePct: number;
   avgWipCount: number | null;
+  avgWorkers: number | null;
+  detectorSamples: number;
+  workload: ReturnType<typeof estimateWorkload>;
   avgQueueOccupancyPct: number;
   /** Bottleneck intelligence */
   status: 'balanced' | 'bottleneck' | 'starved' | 'blocked' | 'underutilized' | 'inactive';
@@ -121,6 +125,7 @@ export interface PipelineVisionReport {
   id: string;
   schemaVersion: '2.0';
   captureContext?: string;
+  productLabel?: string;
   sourceName: string;
   sourceType: 'upload' | 'camera' | 'demo_simulation';
   analyzedAtIso: string;
@@ -446,8 +451,8 @@ export function buildPipelineVisionReport(params: {
           timeSec: f.timeSec,
           stationId: zone.stationId,
           zoneId: zone.id,
-          eventType: 'PART_ENTRY',
-          detail: `${zone.label}: workpiece/operator entered processing zone (${f.entriesThisFrame})`,
+          eventType: 'MOTION_ENTRY',
+          detail: `${zone.label}: motion entered processing zone (${f.entriesThisFrame})`,
           value: f.entriesThisFrame,
         });
       }
@@ -459,8 +464,8 @@ export function buildPipelineVisionReport(params: {
           timeSec: f.timeSec,
           stationId: zone.stationId,
           zoneId: zone.id,
-          eventType: 'PART_EXIT',
-          detail: `${zone.label}: unit exited output line (${f.exitsThisFrame})`,
+          eventType: 'MOTION_EXIT',
+          detail: `${zone.label}: motion track exited (${f.exitsThisFrame})`,
           value: f.exitsThisFrame,
         });
       }
@@ -658,6 +663,7 @@ export function buildPipelineVisionReport(params: {
     const totalCyc = completed.reduce((a, c) => a + c.totalDurationSec, 0);
     const processingTimeSharePct = totalCyc > 0 ? round1((totalProc / totalCyc) * 100) : 0;
 
+    const people = zFrames.flatMap(f => f.workerCount == null ? [] : [f.workerCount]);
     const samples = zFrames.flatMap((f) => f.wipCount == null ? [] : [f.wipCount]);
     const avgWipCount = samples.length
       ? round1(samples.reduce((a, b) => a + b, 0) / samples.length)
@@ -755,6 +761,9 @@ export function buildPipelineVisionReport(params: {
       cvRatio,
       processingTimeSharePct,
       avgWipCount,
+      avgWorkers: people.length ? round1(people.reduce((a, b) => a + b, 0) / people.length) : null,
+      detectorSamples: people.length,
+      workload: estimateWorkload(cycles, taktTimeSec),
       avgQueueOccupancyPct,
       status,
       rootCause,
@@ -961,6 +970,13 @@ export function buildPipelineReportCsv(report: PipelineVisionReport): string {
     'Blocked (%)',
     'Rework (%)',
     'Unknown (%)',
+    'Product label',
+    'Detector samples',
+    'Avg people',
+    'Avg WIP',
+    'Active work (s)',
+    'Load vs takt (%)',
+    'Work samples',
     'Detected Cycles',
     'Complete Cycles',
     'Micro-Stops',
@@ -992,6 +1008,13 @@ export function buildPipelineReportCsv(report: PipelineVisionReport): string {
       l.classBreakdownPct.Blocked,
       l.classBreakdownPct.Rework,
       l.classBreakdownPct.Unknown,
+      report.productLabel ?? '',
+      l.detectorSamples,
+      l.avgWorkers ?? '',
+      l.avgWipCount ?? '',
+      l.workload.activeSec ?? '',
+      l.workload.loadPct ?? '',
+      l.workload.samples,
       l.detectedCycles,
       l.completeCycles,
       l.microStoppageCount,
@@ -1040,6 +1063,9 @@ export function buildEventBundleJson(report: PipelineVisionReport): string {
       sampleFps: report.sampleFps,
       videoDurationSec: report.videoDurationSec,
       zones: report.zones,
+      productLabel: report.productLabel,
+      stationMetrics: report.lines.map(({ stationId, avgWorkers, avgWipCount, detectorSamples, workload }) =>
+        ({ stationId, avgWorkers, avgWipCount, detectorSamples, workload })),
       events: report.events,
       changePoints: report.changePoints,
       movingBottlenecks: report.movingBottlenecks,

@@ -1,13 +1,7 @@
-import type { PipelineVisionReport, CycleEventRecord } from './productionEvents';
-import { percentile } from './productionEvents';
+import type { PipelineVisionReport } from './productionEvents';
+import { estimateWorkload } from './workload';
 import type { SolveResponse, StationResult, StationConfig } from './types';
 import type { TwinComparisonResult } from './digitalTwin';
-
-export function activeTimes(cycles: CycleEventRecord[]) {
-  return cycles.filter(c => c.complete && !c.hasRework && !c.overlapping && !c.abnormal)
-    .map(c => c.processingTimeSec + c.handlingTimeSec + c.inspectionTimeSec)
-    .filter(t => Number.isFinite(t) && t > 0);
-}
 
 // The assigned standard work is the reference. Customer demand is never a speed signal.
 export function calibrateStations(stations: StationConfig[], baseline: StationResult[], report: PipelineVisionReport) {
@@ -18,14 +12,14 @@ export function calibrateStations(stations: StationConfig[], baseline: StationRe
     if (!st.active || !current?.used) return st;
     const matches = report.lines.filter(l => l.stationId === st.id);
     const line = matches[0];
-    const times = line ? activeTimes(line.cycles) : [];
-    if (matches.length !== 1 || times.length < 3 || !(line.avgConfidence >= 0.7) ||
+    const work = estimateWorkload(line?.cycles ?? [], report.taktTimeSec);
+    if (matches.length !== 1 || work.samples < 3 || !work.activeSec || !(line.avgConfidence >= 0.7) ||
         !(line.unknownPct <= 10) || ['inactive', 'starved', 'blocked'].includes(line.status)) {
       issues.push(st.id + ' needs one reliable zone and at least three complete normal cycles.');
       return st;
     }
     const standard = current.tasks.reduce((sum, task) => sum + task.standardTimeSec, 0);
-    const measured = standard / percentile(times, 0.5);
+    const measured = standard / work.activeSec;
     if (!Number.isFinite(measured) || measured <= 0) {
       issues.push(st.id + ' has invalid standard work.');
       return st;
