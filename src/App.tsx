@@ -43,7 +43,7 @@ import type {
 import type { PipelineVisionReport } from './lib/productionEvents';
 
 const STORAGE_KEY = 'flowbalance_workspace_v1';
-const CV_REPORT_STORAGE_KEY = 'flowbalance_cv_report_v2';
+const CV_REPORT_STORAGE_KEY = 'flowbalance_cv_report_v3';
 
 function loadInitialVisionReport(): PipelineVisionReport | null {
   try {
@@ -375,14 +375,13 @@ export default function App() {
     showNotice('Manual override applied.');
   };
 
-  const handleApproveRebalance = (nextStations: StationConfig[], note: string) => {
+  const handleApproveRebalance = (nextStations: StationConfig[], reviewed: SolveResponse, note: string) => {
     setStations(nextStations);
+    setResult(reviewed);
+    setLastSimulation(null);
     setLastRebalanceAppliedAtMs(Date.now());
     setView('overview');
-    runOptimize({
-      nextStations,
-      toast: note,
-    });
+    showNotice(note);
   };
 
   const handleExportCsv = async () => {

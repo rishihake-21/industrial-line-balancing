@@ -63,7 +63,7 @@ interface VisionAuditViewProps {
   report: PipelineVisionReport | null;
   onReportChange: (report: PipelineVisionReport | null) => void;
   lastAppliedAtMs: number | null;
-  onApproveRebalance: (nextStations: StationConfig[], note: string) => void;
+  onApproveRebalance: (nextStations: StationConfig[], reviewed: SolveResponse, note: string) => void;
 }
 
 const ANALYSIS_W = 320;
@@ -113,6 +113,7 @@ export function VisionAuditView({
   lastAppliedAtMs,
   onApproveRebalance,
 }: VisionAuditViewProps) {
+  const captureContext = JSON.stringify([tasks, stations, shift, mode, currentResult.assignments]);
   const [zones, setZones] = useState<PolygonZone[]>(() => presetToPolygons(DEMO_VIDEO_PRESETS[0]));
   const [sourceType, setSourceType] = useState<'preset' | 'upload' | 'camera' | 'demo'>('preset');
   const [activePresetId, setActivePresetId] = useState<string | null>(DEMO_VIDEO_PRESETS[0].id);
@@ -647,6 +648,7 @@ export function VisionAuditView({
           taktTimeSec: targetTakt,
           availableShiftSec: shift.availableShiftSec,
         });
+        if (!opts?.zonesOverride && sourceType === 'upload') built.captureContext = captureContext;
         onReportChange(built);
       } else if (!cancelRef.current && frameFeatures.length < 4) {
         setErrorMsg('Too few sequential frames decoded. Try lowering Target FPS or re-uploading an H.264 MP4.');
@@ -964,6 +966,7 @@ export function VisionAuditView({
         taktTimeSec,
         availableShiftSec: shift.availableShiftSec,
       });
+      built.captureContext = captureContext;
       onReportChange(built);
     } else {
       setErrorMsg('Capture at least 2 seconds of live footage before finishing.');
@@ -1376,7 +1379,7 @@ export function VisionAuditView({
                     </div>
                     <div className="flex justify-between text-[10px] font-mono tabular-nums text-slate-500">
                       <span>Flow {feat ? `${feat.flowMagnitude}px` : '—'}</span>
-                      <span>WIP {feat ? feat.wipCount : repLine ? repLine.avgWipCount : '—'}</span>
+                      <span>WIP {(feat ? feat.wipCount : repLine?.avgWipCount) ?? '—'}</span>
                       <span>
                         Conf {feat ? `${Math.round(feat.confidence * 100)}%` : repLine ? `${Math.round(repLine.avgConfidence * 100)}%` : '—'}
                       </span>
@@ -1760,8 +1763,9 @@ export function VisionAuditView({
       )}
 
       {/* Digital Twin DES + Human-in-the-Loop Approval Gate */}
-      {report && (
+      {report && approvalOpen && !isAnalyzing && (
         <DigitalTwinApprovalModal
+          captureContext={captureContext}
           open={approvalOpen}
           onClose={() => setApprovalOpen(false)}
           report={report}

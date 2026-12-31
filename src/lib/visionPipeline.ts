@@ -126,7 +126,8 @@ export interface ZoneFrameFeatures {
   flowAngleDeg: number;
   /** Tracked object/workpiece counts & kinematics */
   activeTrackCount: number;
-  wipCount: number;
+  /** null until a product-aware detector supplies a measurement. */
+  wipCount: number | null;
   meanVelocity: number;
   meanAcceleration: number;
   maxDwellSec: number;
@@ -611,7 +612,7 @@ export class StreamingVisionProcessor {
         flowMagnitude: 0,
         flowAngleDeg: 0,
         activeTrackCount: 0,
-        wipCount: 0,
+        wipCount: null,
         meanVelocity: 0,
         meanAcceleration: 0,
         maxDwellSec: 0,
@@ -839,7 +840,7 @@ export class StreamingVisionProcessor {
         flowMagnitude: flow.magnitude,
         flowAngleDeg: flow.angleDeg,
         activeTrackCount: zoneTracks.length,
-        wipCount: zoneTracks.length,
+        wipCount: null,
         meanVelocity,
         meanAcceleration,
         maxDwellSec,
@@ -973,6 +974,7 @@ export class StreamingVisionProcessor {
         if (loc.zoneId) {
           zoneEntries.set(loc.zoneId, (zoneEntries.get(loc.zoneId) ?? 0) + 1);
         }
+        matchedTrackIds.add(this.nextTrackId);
         this.tracks.push({
           trackId: this.nextTrackId++,
           cx: b.cx,
@@ -1000,7 +1002,7 @@ export class StreamingVisionProcessor {
     // Age unmatched tracks and emit exit when expired
     const alive: TrackedObject[] = [];
     for (const tr of this.tracks) {
-      if (!matchedTrackIds.has(tr.trackId) && tr.ageFrames > 1) {
+      if (!matchedTrackIds.has(tr.trackId)) {
         tr.missedFrames++;
         tr.cx += tr.vx * dt * 0.5;
         tr.cy += tr.vy * dt * 0.5;

@@ -1,13 +1,15 @@
-import { useMemo, useState } from 'react';
+import { approvalBlocker, calibrateStations } from '../lib/rebalance';
+import { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, ShieldAlert, X, Activity } from 'lucide-react';
 import { comparePlansInDigitalTwin } from '../lib/digitalTwin';
 import { formatPct, formatSec } from '../lib/format';
 import type { PipelineVisionReport } from '../lib/productionEvents';
-import { optimizeLine } from '../lib/solver';
+import { evaluateAssignment, optimizeLine } from '../lib/solver';
 import type { OptimizationMode, ShiftConfig, SolveResponse, StationConfig, TaskItem } from '../lib/types';
 
 interface DigitalTwinApprovalModalProps {
   open: boolean;
+  captureContext: string;
   onClose: () => void;
   report: PipelineVisionReport;
   tasks: TaskItem[];
@@ -16,13 +18,14 @@ interface DigitalTwinApprovalModalProps {
   mode: OptimizationMode;
   currentResult: SolveResponse;
   lastAppliedAtMs: number | null;
-  onApproveAndApply: (nextStations: StationConfig[], note: string) => void;
+  onApproveAndApply: (nextStations: StationConfig[], reviewed: SolveResponse, note: string) => void;
 }
 
 const COOLDOWN_MS = 60_000;
 
 export function DigitalTwinApprovalModal({
   open,
+  captureContext,
   onClose,
   report,
   tasks,
@@ -39,33 +42,29 @@ export function DigitalTwinApprovalModal({
   const [downtimeDurationSec, setDowntimeDurationSec] = useState(60);
   const [approvedChecked, setApprovedChecked] = useState(false);
 
-  const cooldownRemainingSec = useMemo(() => {
-    if (!lastAppliedAtMs) return 0;
-    return Math.max(0, Math.ceil((COOLDOWN_MS - (Date.now() - lastAppliedAtMs)) / 1000));
-  }, [lastAppliedAtMs, open]);
+  const [now, setNow] = useState(Date.now);
+  const cooldownRemainingSec = lastAppliedAtMs
+    ? Math.max(0, Math.ceil((COOLDOWN_MS - (now - lastAppliedAtMs)) / 1000)) : 0;
+  useEffect(() => {
+    if (!cooldownRemainingSec) return;
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [cooldownRemainingSec]);
 
-  // Compute proposed station speed multipliers strictly from measured median cycles vs Takt
   const proposal = useMemo(() => {
-    const cvByStation: Record<string, number> = {};
-    const nextStations = stations.map((st) => {
-      const line = report.lines.find((l) => l.stationId === st.id && l.status !== 'inactive');
-      if (!line || line.medianCycleSec <= 0) return st;
-      cvByStation[st.id] = line.cvRatio;
-      return {
-        ...st,
-        efficiency: line.recommendedMultiplier,
-      };
-    });
-
+    const { nextStations, cvByStation, issues } = calibrateStations(stations, currentResult.stationResults, report);
+    // Compare both plans under the same measured conditions.
+    const baseline = evaluateAssignment(tasks, nextStations, shift, currentResult.assignments);
     const proposedResult = optimizeLine({
       tasks,
       stations: nextStations,
       shift,
       mode,
+      baselineAssignments: currentResult.assignments,
     });
 
     const twin = comparePlansInDigitalTwin(
-      currentResult.stationResults,
+      baseline.stationResults,
       proposedResult.stationResults,
       {
         entityCount,
@@ -78,23 +77,25 @@ export function DigitalTwinApprovalModal({
       cvByStation
     );
 
-    return { nextStations, proposedResult, twin };
+    return { nextStations, proposedResult, twin, issues };
   }, [
     stations,
     report,
     tasks,
     shift,
     mode,
-    currentResult.stationResults,
+    currentResult,
     entityCount,
     bufferCapacity,
     downtimeStationId,
     downtimeDurationSec,
   ]);
 
+  useEffect(() => setApprovedChecked(false), [proposal]);
   if (!open) return null;
 
-  const { twin, nextStations } = proposal;
+  const { twin, nextStations, proposedResult, issues } = proposal;
+  const blocker = approvalBlocker(report, captureContext, issues, proposedResult, twin, entityCount, lastAppliedAtMs, now);
 
   return (
     <div
@@ -129,7 +130,7 @@ export function DigitalTwinApprovalModal({
             <div className="p-3 rounded-md bg-amber-50 border border-amber-200 text-amber-900 flex items-center gap-2">
               <ShieldAlert className="w-4 h-4 shrink-0 text-amber-700" />
               <span>
-                Rebalancing cooldown active ({cooldownRemainingSec}s remaining). Review simulation before overriding.
+                Rebalancing cooldown active ({cooldownRemainingSec}s remaining). Review the simulation while waiting.
               </span>
             </div>
           )}
@@ -211,13 +212,13 @@ export function DigitalTwinApprovalModal({
           {/* Verdict Banner */}
           <div
             className={`p-3 rounded-md border flex items-center gap-2 font-medium ${
-              twin.validatedImprovement
+              !blocker
                 ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
                 : 'bg-amber-50 border-amber-200 text-amber-900'
             }`}
           >
             <Activity className="w-4 h-4 shrink-0" />
-            <span>{twin.verdict}</span>
+            <span>{blocker ?? twin.verdict}</span>
           </div>
 
           {/* Current vs Proposed DES KPI Comparison */}
@@ -303,10 +304,16 @@ export function DigitalTwinApprovalModal({
             </table>
           </div>
 
-          {/* Human Approval Sign-Off */}
+          <div className="space-y-1">
+            <strong>Proposed task moves</strong>
+            {tasks.filter(t => currentResult.assignments[t.id] !== proposedResult.assignments[t.id]).map(t =>
+              <div key={t.id}>{t.name} · {currentResult.assignments[t.id]} → {proposedResult.assignments[t.id] ?? 'Unassigned'}</div>
+            )}
+          </div>
           <label className="flex items-start gap-2.5 p-3 rounded-md bg-slate-50 border border-slate-200 cursor-pointer select-none">
             <input
               type="checkbox"
+              disabled={!!blocker}
               checked={approvedChecked}
               onChange={(e) => setApprovedChecked(e.target.checked)}
               className="mt-0.5 rounded border-slate-300"
@@ -327,10 +334,12 @@ export function DigitalTwinApprovalModal({
           </button>
           <button
             type="button"
-            disabled={!approvedChecked}
+            disabled={!approvedChecked || !!blocker}
             onClick={() => {
+              if (blocker || !approvedChecked) return;
               onApproveAndApply(
                 nextStations,
+                proposedResult,
                 `Approved DES-validated rebalance (${twin.proposed.throughputUnitsPerHour} u/hr projected).`
               );
               setApprovedChecked(false);

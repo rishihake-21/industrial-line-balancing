@@ -1,3 +1,4 @@
+import { approvalBlocker, calibrateStations } from './rebalance';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -97,6 +98,13 @@ test('StreamingVisionProcessor handles background init, illumination gain, blob 
   assert.equal(lastFeatures[1].fgPct, 0, 'Expected Z2 clean background');
   assert.ok(lastFeatures[0].illuminationGain < 1.0, 'Illumination normalization should compensate brightening');
   assert.notEqual(lastFeatures[0].rawClass, 'Starved');
+
+  assert.equal(lastFeatures[0].wipCount, null);
+  const flash = new StreamingVisionProcessor(width, height, zones, { minBlobAreaPx: 10 });
+  flash.processFrame(makeFrame(null), 0, false);
+  assert.ok(flash.processFrame(makeFrame(12), 0.1, false).tracks.length > 0);
+  for (let i = 2; i < 8; i++) flash.processFrame(makeFrame(null), i / 10, false);
+  assert.equal(flash.processFrame(makeFrame(null), 0.8, false).tracks.length, 0);
 
   const unknownCheck = classifyZoneActivity({
     fgPct: 72,
@@ -215,6 +223,39 @@ test('buildPipelineVisionReport computes event-based cycles, micro-stops, CUSUM 
   assert.ok(report.lines[0].medianCycleSec > 0);
   assert.ok(report.lines[0].microStoppageCount >= 1);
   assert.equal(report.lines[1].status, 'inactive');
+
+  const withTrailingCycle = buildPipelineVisionReport({
+    sourceName: 'test', sourceType: 'camera', pipelineLabel: 'test', zones,
+    frameFeatures: frameFeatures.slice(0, 44), taktTimeSec: 12, availableShiftSec: 27000,
+  }).lines[0];
+  assert.equal(withTrailingCycle.incompleteCycles, 1);
+  assert.equal(withTrailingCycle.completeCycles, 1);
+  assert.equal(withTrailingCycle.meanCycleSec, withTrailingCycle.cycles[0].totalDurationSec);
+  assert.equal(withTrailingCycle.p90CycleSec, withTrailingCycle.meanCycleSec);
+
+  const scenario = cloneScenario(SCENARIOS[0]);
+  const baseline = evaluateAssignment(scenario.tasks, scenario.stations, scenario.shift, scenario.baselineAssignments);
+  const first = baseline.stationResults.find(s => s.used)!;
+  const observed = { ...report.lines[0].cycles[0], complete: true, abnormal: false, hasRework: false,
+    processingTimeSec: first.loadSec, handlingTimeSec: 0, inspectionTimeSec: 0 };
+  const evidence = { ...report, captureContext: 'line', lines: [
+    { ...report.lines[0], stationId: first.stationId, cycles: [observed, observed, observed] }
+  ] };
+  const calibrate = (taktTimeSec: number) => calibrateStations(
+    scenario.stations, baseline.stationResults, { ...evidence, taktTimeSec });
+  assert.deepEqual(calibrate(45), calibrate(60));
+  assert.ok(Object.keys(calibrate(45).cvByStation).length);
+  const sim = comparePlansInDigitalTwin(baseline.stationResults, baseline.stationResults,
+    { entityCount: 30, warmupUnits: 2, bufferCapacity: 3, seed: 1 });
+  const good = { ...sim, validatedImprovement: true, throughputDeltaUnitsPerHr: 3, leadTimeDeltaSec: 0 };
+  const check = (feasible = true, issues: string[] = [], twin = good, context = 'line', last: number | null = null) =>
+    approvalBlocker(evidence, context, issues, { feasible }, twin, 30, last, 100000);
+  assert.equal(check(), null);
+  assert.ok(check(false));
+  assert.ok(check(true, ['Insufficient evidence']));
+  assert.ok(check(true, [], sim));
+  assert.ok(check(true, [], good, 'different'));
+  assert.ok(check(true, [], good, 'line', 95000));
 
   // Annotate ground truth and verify accuracy tracker
   report.lines[0].segments[0].groundTruthLabel = report.lines[0].segments[0].label;

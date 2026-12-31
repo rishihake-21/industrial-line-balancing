@@ -106,13 +106,12 @@ export interface StationAnalyticsV2 {
   stdDevCycleSec: number;
   cvRatio: number; // coefficient of variation
   processingTimeSharePct: number;
-  avgWipCount: number;
+  avgWipCount: number | null;
   avgQueueOccupancyPct: number;
   /** Bottleneck intelligence */
   status: 'balanced' | 'bottleneck' | 'starved' | 'blocked' | 'underutilized' | 'inactive';
   rootCause: string;
   congestionRiskPct: number;
-  recommendedMultiplier: number; // based on measured median cycle vs Takt
   recommendation: string;
   segments: ActivitySegmentV2[];
   cycles: CycleEventRecord[];
@@ -121,6 +120,7 @@ export interface StationAnalyticsV2 {
 export interface PipelineVisionReport {
   id: string;
   schemaVersion: '2.0';
+  captureContext?: string;
   sourceName: string;
   sourceType: 'upload' | 'camera' | 'demo_simulation';
   analyzedAtIso: string;
@@ -538,7 +538,7 @@ export function buildPipelineVisionReport(params: {
             inspection: 0,
             waiting: 0,
             hasRework: false,
-            incomplete: seg.isIncomplete && s === 0,
+            incomplete: s === 0 || segments[s - 1].label === 'Unknown',
           };
           allEvents.push({
             eventId: `EVT_${eventSeq++}`,
@@ -580,12 +580,12 @@ export function buildPipelineVisionReport(params: {
                 exitTimes.some((t) => Math.abs(t - endT) < 2.0)
                   ? 'ENTRY_EXIT'
                   : 'STATE_CYCLE',
-              complete: !current.incomplete,
+              complete: !current.incomplete && seg.label !== 'Unknown',
               abnormal: false,
               hasRework: current.hasRework,
               overlapping: false,
             });
-            allEvents.push({
+            if (cycles[cycles.length - 1].complete) allEvents.push({
               eventId: `EVT_${eventSeq++}`,
               timeSec: round1(endT),
               stationId: zone.stationId,
@@ -633,7 +633,8 @@ export function buildPipelineVisionReport(params: {
     }
 
     // Cycle statistics (robust median + P75 + P90)
-    const cycDurs = cycles.map((c) => c.totalDurationSec);
+    const completed = cycles.filter((c) => c.complete);
+    const cycDurs = completed.map((c) => c.totalDurationSec);
     const medianCycleSec = percentile(cycDurs, 0.5);
     const p75CycleSec = percentile(cycDurs, 0.75);
     const p90CycleSec = percentile(cycDurs, 0.9);
@@ -647,20 +648,20 @@ export function buildPipelineVisionReport(params: {
     const cvRatio = meanCycleSec > 0 ? round1(stdDevCycleSec / meanCycleSec) : 0;
 
     // Flag abnormal cycles (> median + 1.8*stdDev or rework)
-    for (const c of cycles) {
+    for (const c of completed) {
       if (c.hasRework || (cycDurs.length >= 3 && c.totalDurationSec > medianCycleSec + Math.max(2, stdDevCycleSec * 1.8))) {
         c.abnormal = true;
       }
     }
 
-    const totalProc = cycles.reduce((a, c) => a + c.processingTimeSec + c.inspectionTimeSec, 0);
-    const totalCyc = cycles.reduce((a, c) => a + c.totalDurationSec, 0);
+    const totalProc = completed.reduce((a, c) => a + c.processingTimeSec + c.inspectionTimeSec, 0);
+    const totalCyc = completed.reduce((a, c) => a + c.totalDurationSec, 0);
     const processingTimeSharePct = totalCyc > 0 ? round1((totalProc / totalCyc) * 100) : 0;
 
-    const avgWipCount =
-      zFrames.length > 0
-        ? round1(zFrames.reduce((a, f) => a + f.wipCount, 0) / zFrames.length)
-        : 0;
+    const samples = zFrames.flatMap((f) => f.wipCount == null ? [] : [f.wipCount]);
+    const avgWipCount = samples.length
+      ? round1(samples.reduce((a, b) => a + b, 0) / samples.length)
+      : null;
     const avgQueueOccupancyPct =
       zFrames.length > 0
         ? round1(
@@ -672,7 +673,7 @@ export function buildPipelineVisionReport(params: {
     const microStoppageCount = segments.filter((s) => s.isMicroStoppage).length;
 
     // Statistical change-point detection
-    const cps = detectCycleChangePoints(zone.stationId, zone.label, cycles);
+    const cps = detectCycleChangePoints(zone.stationId, zone.label, completed);
     allChangePoints.push(...cps);
     for (const cp of cps) {
       allEvents.push({
@@ -726,13 +727,6 @@ export function buildPipelineVisionReport(params: {
       )
     );
 
-    // Measured task-duration adjustment multiplier (replaces naive motion ratio!)
-    // Uses median observed cycle relative to Takt, bounded conservatively 0.70..1.25
-    const recommendedMultiplier =
-      medianCycleSec > 0 && taktTimeSec > 0
-        ? Math.min(1.25, Math.max(0.7, Math.round((taktTimeSec / medianCycleSec) * 20) / 20))
-        : 1.0;
-
     return {
       zoneId: zone.id,
       stationId: zone.stationId,
@@ -765,7 +759,6 @@ export function buildPipelineVisionReport(params: {
       status,
       rootCause,
       congestionRiskPct,
-      recommendedMultiplier,
       recommendation,
       segments,
       cycles,
